@@ -197,11 +197,7 @@ DAViCal is published on **`127.0.0.1:8080` only**. From other machines it is rea
 | Calendar           | `https://calendar.example.com/caldav.php/<user>/calendar/`               |
 | Address book       | `https://calendar.example.com/caldav.php/<user>/addresses/`              |
 
-Admin UI from another machine via SSH tunnel, then open `http://localhost:8080/` locally:
-
-```sh
-ssh -L 8080:localhost:8080 <host>
-```
+From another machine the admin UI is only reachable via SSH tunnel (see [Admin UI via SSH tunnel](#admin-ui-via-ssh-tunnel)).
 
 Caddy internally passes paths without `caldav.php` (e.g. `/max/calendar/`) on to `caldav.php`.
 Excluded are the start page, `*.php` and static files.
@@ -376,8 +372,7 @@ Further rules:
 
 ## Manual admin tasks (web UI)
 
-Log in at `http://localhost:8080/` on the host (or through the SSH tunnel, see [URLs and clients](#urls-and-clients))
-as the local `admin`.
+Log in at `http://localhost:8080/` on the host (or through the SSH tunnel, see below) as the local `admin`.
 
 - **Set up group calendars:**
   1. Open the group's principal and create one or more calendars, e.g. `holidays` and `everyday`.
@@ -396,6 +391,48 @@ as the local `admin`.
 
 Do not change in the UI, because the sync overwrites it: name and email of LDAP users, group memberships
 of LDAP groups, passwords of LDAP users, the group calendar bindings created by the sync.
+
+### Admin UI via SSH tunnel
+
+DAViCal is bound to `127.0.0.1:8080` on the Docker host. An SSH tunnel forwards a port on your machine to that
+address, so to DAViCal the request looks as if it came from the host itself:
+
+```
+browser ──► localhost:8080 (your machine) ══SSH══► Docker host: localhost:8080 ──► container davical:80
+```
+
+1. **Open the tunnel** (on your machine; `<host>` = Docker host you have SSH access to):
+   ```sh
+   ssh -L 8080:localhost:8080 <user>@<host>
+   ```
+   Local port `8080` → `localhost:8080` as resolved **on the host**, not on your machine.
+2. **Keep the SSH session open**; the tunnel only exists while it runs.
+3. Open **`http://localhost:8080/`** in the browser.
+4. Log in as **`admin`** with the **local DAViCal password**. LDAP accounts with the `Admin` role use their LDAP
+   password.
+5. When done, end the SSH session; this closes the tunnel.
+
+Variants:
+- **Local port 8080 already in use:** pick another local port, e.g.
+  `ssh -L 18080:localhost:8080 <user>@<host>`, then open `http://localhost:18080/`.
+- **Tunnel only, no shell, in the background:** `ssh -fN -L 8080:localhost:8080 <user>@<host>`;
+  stop it with `pkill -f 'L 8080:localhost:8080'`.
+- **Permanently in `~/.ssh/config`:**
+  ```
+  Host davical-admin
+    HostName <host>
+    User <user>
+    LocalForward 8080 localhost:8080
+  ```
+  Then `ssh davical-admin` is enough.
+- **Windows:** `ssh -L …` works the same in PowerShell (OpenSSH is built in). In PuTTY:
+  *Connection → SSH → Tunnels*, source port `8080`, destination `localhost:8080`.
+
+Notes:
+- **If Docker runs on your own machine**, no tunnel is needed; open `http://localhost:8080/` directly.
+- **The tunnel is encrypted**, even though DAViCal itself only speaks HTTP; the admin password only travels inside
+  the SSH connection.
+- **SSH access to the host is the gate:** whoever has it can reach the admin UI; the DAViCal login applies on top.
 
 ## Operations
 
