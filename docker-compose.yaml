@@ -1,0 +1,161 @@
+# DAViCal and LDAP settings, shared by the web service and the sync sidecar
+# (both read config.php). Empty DAVICAL_LDAP_URI = LDAP off, local DAViCal users only.
+# *_BASE: separate multiple base DNs with ';' (e.g. "ou=a,dc=x,dc=org;ou=b,dc=x,dc=org").
+# *_LOCAL_USERS / *_LOCAL_GROUPS: separate names with ','.
+x-ldap-env: &ldap-env
+  DAVICAL_SYSTEM_NAME: ${DAVICAL_SYSTEM_NAME:-DAViCal CalDAV Server}
+  DAVICAL_ADMIN_EMAIL: ${DAVICAL_ADMIN_EMAIL:-admin@example.invalid}
+  DAVICAL_LOCALE: ${DAVICAL_LOCALE:-de_DE}
+  DAVICAL_LDAP_URI: ${DAVICAL_LDAP_URI:-}
+  DAVICAL_LDAP_STARTTLS: ${DAVICAL_LDAP_STARTTLS:-false}
+  DAVICAL_LDAP_BIND_DN: ${DAVICAL_LDAP_BIND_DN:-}
+  DAVICAL_LDAP_BIND_PW: ${DAVICAL_LDAP_BIND_PW:-}
+  DAVICAL_LDAP_USER_BASE: ${DAVICAL_LDAP_USER_BASE:-}
+  DAVICAL_LDAP_USER_FILTER: ${DAVICAL_LDAP_USER_FILTER:-(objectClass=inetOrgPerson)}
+  DAVICAL_LDAP_USER_ATTR: ${DAVICAL_LDAP_USER_ATTR:-uid}
+  DAVICAL_LDAP_MODIFIED_ATTR: ${DAVICAL_LDAP_MODIFIED_ATTR:-modifyTimestamp}
+  DAVICAL_LDAP_FULLNAME_ATTR: ${DAVICAL_LDAP_FULLNAME_ATTR:-cn}
+  DAVICAL_LDAP_EMAIL_ATTR: ${DAVICAL_LDAP_EMAIL_ATTR:-mail}
+  DAVICAL_LDAP_GROUP_BASE: ${DAVICAL_LDAP_GROUP_BASE:-}
+  DAVICAL_LDAP_GROUP_FILTER: ${DAVICAL_LDAP_GROUP_FILTER:-(objectClass=groupOfNames)}
+  DAVICAL_LDAP_GROUP_NAME_ATTR: ${DAVICAL_LDAP_GROUP_NAME_ATTR:-cn}
+  DAVICAL_LDAP_GROUP_FULLNAME_ATTR: ${DAVICAL_LDAP_GROUP_FULLNAME_ATTR:-cn}
+  DAVICAL_LDAP_GROUP_MEMBER_ATTR: ${DAVICAL_LDAP_GROUP_MEMBER_ATTR:-member}
+  DAVICAL_LDAP_LOCAL_USERS: ${DAVICAL_LDAP_LOCAL_USERS:-admin}
+  DAVICAL_LDAP_LOCAL_GROUPS: ${DAVICAL_LDAP_LOCAL_GROUPS:-}
+
+services:
+  davical-db:
+    image: postgres:19.0-trixie
+    container_name: davical-db
+    restart: unless-stopped
+    # No published port: DAViCal reaches the DB internally at davical-db:5432.
+    # Access from the host: docker exec -it davical-db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-davical}
+      # Restore: only with an empty davical-pgdata/. Empty = newest backup from
+      # data/backups/, otherwise data/davical_dump.sql. For a specific state
+      # e.g. /dump/backups/davical-20261201-003000.sql.gz
+      DUMP_FILE: ${DAVICAL_RESTORE_FILE:-}
+    volumes:
+      - ./davical-pgdata:/var/lib/postgresql
+      # Dumps and backups in the container under /dump (read-only)
+      - ./data:/dump:ro
+      # Init scripts: run only on first start (empty data volume)
+      - ./scripts/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  davical:
+    build: ./davical
+    image: davical-frankenphp:local
+    container_name: davical
+    restart: unless-stopped
+    depends_on:
+      davical-db:
+        condition: service_healthy
+    environment:
+      TZ: Europe/Berlin
+      DAVICAL_DB_HOST: davical-db
+      DAVICAL_DB_NAME: ${POSTGRES_DB:-davical}
+      DAVICAL_APP_USER: davical_app
+      DAVICAL_APP_PASSWORD: ${DAVICAL_APP_PASSWORD:-davical_app}
+      DAVICAL_DBA_USER: davical_dba
+      DAVICAL_DBA_PASSWORD: ${DAVICAL_DBA_PASSWORD:-davical_dba}
+      # Superuser only for setting the role passwords at startup
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      <<: *ldap-env
+    ports:
+      # Only on localhost (DAVICAL_PORT, default 8080): from outside, DAViCal is
+      # reachable only through the reverse proxy and its allowlist (see README).
+      # Admin UI from another machine: ssh -L 8080:localhost:8080 <host>
+      - "127.0.0.1:${DAVICAL_PORT:-8080}:80"
+    volumes:
+      - davical-caddy-data:/data
+      - davical-caddy-config:/config
+      # Optional: CA of the LDAP server as ./ldap-ca/ca.pem (for ldaps/StartTLS)
+      - ./ldap-ca:/etc/ldap-ca:ro
+
+  # Periodic LDAP sync.
+  #
+  # Why, despite the LDAP check at login? LDAP_check() verifies the password and
+  # only creates or updates the user who is logging in. Only the sync handles:
+  #  - LDAP groups and memberships (sync_LDAP_groups) – no group is read at
+  #    login; important for calendars shared via groups.
+  #  - Deactivating users that were deleted in LDAP (usr.active=false).
+  #  - Creating all users up front, so they can be selected for shares and
+  #    invitations before their first login.
+  #  - Locking local passwords (ldap-sync.php): config.php sets
+  #    authenticate_hook['optional']=true (for the local admin). DAViCal then
+  #    checks the password in the DB FIRST and only then LDAP. Old passwords
+  #    taken over from the dump would otherwise stay valid, even for locked or
+  #    deleted LDAP users. The sync sets them to '!ldap'. Login never changes
+  #    the password field.
+  #  - Binding group calendars into the members' homes (dav_binding,
+  #    /<user>/<group>-<calendar>/), controlled by DAVICAL_LDAP_GROUP_TO_BINDINGS_SYNC
+  #    (true = sync, false = do nothing, remove = remove managed bindings).
+  davical-ldap-sync:
+    image: davical-frankenphp:local
+    container_name: davical-ldap-sync
+    restart: unless-stopped
+    depends_on:
+      # only after the schema update in the davical service (healthy = FrankenPHP running)
+      davical:
+        condition: service_healthy
+    command: ["davical-ldap-sync-loop"]
+    # The healthcheck inherited from the FrankenPHP image checks the web server,
+    # which does not run here.
+    healthcheck:
+      disable: true
+    environment:
+      TZ: Europe/Berlin
+      DAVICAL_DB_HOST: davical-db
+      DAVICAL_DB_NAME: ${POSTGRES_DB:-davical}
+      DAVICAL_APP_USER: davical_app
+      DAVICAL_APP_PASSWORD: ${DAVICAL_APP_PASSWORD:-davical_app}
+      # Schema update and role setup are done by the davical service
+      DAVICAL_SKIP_DB_UPDATE: "true"
+      DAVICAL_LDAP_SYNC_INTERVAL: ${DAVICAL_LDAP_SYNC_INTERVAL:-3600}
+      DAVICAL_LDAP_SYNC_RETRY: ${DAVICAL_LDAP_SYNC_RETRY:-60}
+      DAVICAL_LDAP_GROUP_TO_BINDINGS_SYNC: ${DAVICAL_LDAP_GROUP_TO_BINDINGS_SYNC:-true}
+      <<: *ldap-env
+    volumes:
+      # Optional: CA of the LDAP server as ./ldap-ca/ca.pem (for ldaps/StartTLS)
+      - ./ldap-ca:/etc/ldap-ca:ro
+
+  # Daily database backup to ./data/backups/ (davical-YYYYmmdd-HHMMSS.sql.gz,
+  # local time). Kept: the last DAVICAL_BACKUP_KEEP_DAYS days and one backup
+  # for each of the last DAVICAL_BACKUP_KEEP_MONTHS month ends.
+  # Same image as the DB, so pg_dump matches the server version.
+  # Manual backup: docker exec davical-backup bash /opt/backup/backup.sh
+  davical-backup:
+    image: postgres:19.0-trixie
+    container_name: davical-backup
+    restart: unless-stopped
+    depends_on:
+      davical-db:
+        condition: service_healthy
+    entrypoint: ["bash", "/opt/backup/backup-loop.sh"]
+    environment:
+      TZ: Europe/Berlin
+      PGHOST: davical-db
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      PGDATABASE: ${POSTGRES_DB:-davical}
+      BACKUP_DIR: /backups
+      DAVICAL_BACKUP_TIME: ${DAVICAL_BACKUP_TIME:-00:30}
+      DAVICAL_BACKUP_KEEP_DAYS: ${DAVICAL_BACKUP_KEEP_DAYS:-10}
+      DAVICAL_BACKUP_KEEP_MONTHS: ${DAVICAL_BACKUP_KEEP_MONTHS:-6}
+    volumes:
+      - ./data/backups:/backups
+      - ./scripts/backup:/opt/backup:ro
+
+volumes:
+  davical-caddy-data:
+  davical-caddy-config:

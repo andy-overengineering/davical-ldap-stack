@@ -1,0 +1,7 @@
+# Secrets and environment-specific configuration
+.env
+ldap-ca/
+
+# Data: database files, dumps and backups (password hashes, personal data)
+davical-pgdata/
+data/

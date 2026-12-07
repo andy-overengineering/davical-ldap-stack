@@ -1,0 +1,24 @@
+{
+	frankenphp
+	auto_https off
+}
+
+:80 {
+	root * /usr/share/davical/htdocs
+	encode zstd gzip
+
+	# Autodiscovery for CalDAV/CardDAV clients
+	redir /.well-known/caldav /caldav.php/ 301
+	redir /.well-known/carddav /caldav.php/ 301
+
+	# Pass URLs without caldav.php (e.g. /max/calendar/) on to caldav.php.
+	# Excluded: start page (admin UI), *.php scripts and existing files (CSS/JS/images).
+	@dav {
+		not path /
+		not path_regexp ^/[^/]+\.php(/|$)
+		not file
+	}
+	rewrite @dav /caldav.php{uri}
+
+	php_server
+}
